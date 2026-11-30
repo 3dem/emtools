@@ -100,7 +100,7 @@ def main():
     p.add_argument('--compare', '-c', 
                   help="Compare the image with another image.")
     g = p.add_argument_group('Micrograph thumbnails')
-    g.add_argument('--thumbnails', action='store_true',
+    g.add_argument('--thumbnails', '-t', action='store_true',
                    help="Create the micrograph thumbnails of a project (all the "
                         "jobs with micrographs) or of a job folder, in "
                         "<project>/.emhub/thumbnails")
@@ -109,7 +109,7 @@ def main():
     g.add_argument('--remove-mrc', action='store_true',
                    help="Remove the micrographs .mrc files that have a valid "
                         "thumbnail (dry run, use --force to remove them)")
-    g.add_argument('--force', action='store_true',
+    g.add_argument('--force', '-f', action='store_true',
                    help="Really remove the .mrc files with --remove-mrc")
     args = p.parse_args()
 
