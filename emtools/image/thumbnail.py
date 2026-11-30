@@ -17,6 +17,9 @@
 from doctest import OutputChecker
 import io
 import os
+import glob
+import json
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import base64
 import mrcfile
@@ -307,6 +310,206 @@ class Thumbnail:
                 return preview_thumb.from_pil(montage)
 
         raise Exception("Can not generate preview for: %s" % imagePath)
+
+    # Cached micrograph thumbnails of a project, e.g. Thumbnail.MicrographCache(root)
+    class MicrographCache:
+        """
+        Cached thumbnails of the micrographs of a (Relion-like) processing project.
+
+        The thumbnail of a micrograph is stored in the project folder as::
+
+            <root>/.emhub/thumbnails/<micrograph path without extension>_thumb.jpg
+
+        (e.g. Preprocess/job002/Micrographs/mic_001.mrc ->
+        .emhub/thumbnails/Preprocess/job002/Micrographs/mic_001_thumb.jpg), a JPEG
+        whose comment is a JSON with:
+
+        - scale: micrograph pixels per thumbnail pixel (to draw coordinates)
+        - shape: [width, height] of the micrograph in pixels
+        - pixel_size: of the micrograph in Å (from its header, None if unknown)
+
+        The thumbnail is valid while it is newer than its micrograph, or if the
+        micrograph was removed (the thumbnail is then all that is left of it).
+        """
+        FOLDER = os.path.join('.emhub', 'thumbnails')
+        SUFFIX = '_thumb.jpg'
+        MAX_SIZE = 768
+        QUALITY = 85
+        # STAR files with the micrographs (rlnMicrographName) of a job
+        STAR_PATTERNS = ['micrographs*.star', 'corrected_micrographs.star']
+        PROJECT_FILE = 'default_pipeline.star'
+
+        def __init__(self, root, max_size=MAX_SIZE, quality=QUALITY):
+            self.root = os.path.abspath(root)
+            self.max_size = max_size
+            self.quality = quality
+
+        # ---------------------- Paths ---------------------------------------
+        def mic_path(self, mic_path):
+            """ Full path of a micrograph (relative to the project or absolute). """
+            return os.path.normpath(os.path.join(self.root, mic_path))
+
+        def _rel(self, mic_path):
+            """ Path of the micrograph relative to the project root, None if it
+            is outside the project. """
+            rel = os.path.relpath(self.mic_path(mic_path), self.root)
+            return None if rel == '..' or rel.startswith('..' + os.sep) else rel
+
+        def path(self, mic_path):
+            """ Thumbnail path of a micrograph, None if outside the project
+            (not cached). """
+            rel = self._rel(mic_path)
+            if rel is None:
+                return None
+            return os.path.join(self.root, self.FOLDER,
+                                os.path.splitext(rel)[0] + self.SUFFIX)
+
+        # ---------------------- Thumbnails ----------------------------------
+        @staticmethod
+        def _info(data):
+            """ Metadata (comment JSON) of a JPEG thumbnail, None if missing. """
+            try:
+                with PIL.Image.open(io.BytesIO(data)) as img:
+                    info = json.loads(img.info['comment'])
+                return info if 'scale' in info else None
+            except Exception:
+                return None
+
+        def load(self, mic_path):
+            """ (jpeg bytes, info) of the cached thumbnail, None if there is no
+            valid one (missing, older than its micrograph or without info). """
+            thumb = self.path(mic_path)
+            if not thumb or not os.path.exists(thumb):
+                return None
+            mic = self.mic_path(mic_path)
+            if os.path.exists(mic) and os.path.getmtime(thumb) < os.path.getmtime(mic):
+                return None
+            with open(thumb, 'rb') as f:
+                data = f.read()
+            info = self._info(data)
+            return (data, info) if info else None
+
+        def create(self, mic_path, save=True):
+            """ Compute the thumbnail of a micrograph: (jpeg bytes, info).
+            It is saved in the cache if possible (errors writing it are ignored,
+            the thumbnail is then only returned). """
+            mic = self.mic_path(mic_path)
+            with mrcfile.open(mic, permissive=True) as mrc:
+                array = mrc.data[0] if mrc.data.ndim == 3 else mrc.data
+                pixel_size = float(mrc.voxel_size.x) or None
+                ys, xs = array.shape
+                thumb = Thumbnail.Micrograph(max_size=(self.max_size, self.max_size),
+                                             output_format=None)
+                img = thumb.from_array(array)
+
+            info = {'scale': thumb.scale, 'shape': [xs, ys], 'pixel_size': pixel_size}
+            buf = io.BytesIO()
+            img.save(buf, format='JPEG', quality=self.quality,
+                     comment=json.dumps(info).encode())
+            data = buf.getvalue()
+
+            if save and (path := self.path(mic_path)):
+                tmp = f'{path}.{os.getpid()}.tmp'
+                try:
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    with open(tmp, 'wb') as f:
+                        f.write(data)
+                    os.replace(tmp, path)  # atomic, readers never see half files
+                    # Not older than its micrograph (e.g. clock skew between hosts)
+                    if (micTime := os.path.getmtime(mic)) > os.path.getmtime(path):
+                        os.utime(path, (micTime, micTime))
+                except OSError:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+            return data, info
+
+        def get(self, mic_path):
+            """ (jpeg bytes, info) of a micrograph thumbnail, from the cache or
+            computed (and cached). """
+            return self.load(mic_path) or self.create(mic_path)
+
+        # ---------------------- Project / jobs ------------------------------
+        @classmethod
+        def from_path(cls, path, **kwargs):
+            """ (MicrographCache, job) for a project folder (job is None)
+            or for a job folder inside a project (job relative to the root). """
+            path = os.path.abspath(path)
+            root = path
+            while not os.path.exists(os.path.join(root, cls.PROJECT_FILE)):
+                parent = os.path.dirname(root)
+                if parent == root:
+                    raise Exception(f"No project ({cls.PROJECT_FILE}) found for: {path}")
+                root = parent
+            job = None if root == path else os.path.relpath(path, root)
+            return cls(root, **kwargs), job
+
+        def micrographs(self, job=None):
+            """ Micrographs (paths relative to the root) of a job, or of all the
+            jobs of the project, from their micrographs STAR files. Only the
+            micrographs inside the job folder are taken (the ones it produced,
+            e.g. not the input micrographs listed by a CTF job). """
+            from emtools.metadata import StarFile
+
+            if job:
+                jobs = [job]
+            else:
+                jobs = sorted(os.path.relpath(d, self.root)
+                              for d in glob.glob(os.path.join(self.root, '*', 'job*'))
+                              if os.path.isdir(d))
+            mics = set()
+            for j in jobs:
+                prefix = j.rstrip(os.sep) + os.sep
+                stars = set()
+                for pattern in self.STAR_PATTERNS:
+                    stars.update(glob.glob(os.path.join(self.root, j, pattern)))
+                for star in sorted(stars):
+                    with StarFile(star) as sf:
+                        if 'micrographs' not in sf.getTableNames():
+                            continue
+                        for row in sf.iterTable('micrographs', guessType=False):
+                            name = getattr(row, 'rlnMicrographName', None)
+                            if name and (rel := self._rel(name)) and rel.startswith(prefix):
+                                mics.add(rel)
+            return sorted(mics)
+
+        def generate(self, mics, threads=4, log=print):
+            """ Create the missing (or outdated) thumbnails of the micrographs.
+            Return the counters: created, cached, missing (no micrograph nor
+            thumbnail) and failed. """
+            counts = {'created': 0, 'cached': 0, 'missing': 0, 'failed': 0}
+
+            def _one(mic):
+                if self.load(mic):
+                    return 'cached'
+                if not os.path.exists(self.mic_path(mic)):
+                    return 'missing'
+                try:
+                    self.create(mic)
+                    return 'created' if self.load(mic) else 'failed'
+                except Exception as e:
+                    log(f"ERROR: {mic}: {e}")
+                    return 'failed'
+
+            with ThreadPoolExecutor(max_workers=max(1, threads)) as executor:
+                for i, result in enumerate(executor.map(_one, mics), start=1):
+                    counts[result] += 1
+                    if i % 100 == 0 or i == len(mics):
+                        log(f"  {i}/{len(mics)} {counts}")
+            return counts
+
+        def removable_mrc(self, mics):
+            """ (path, size) of the micrographs that can be removed: their
+            thumbnail is valid and made from them (same shape). """
+            result = []
+            for mic in mics:
+                path = self.mic_path(mic)
+                if not os.path.exists(path) or not (cached := self.load(mic)):
+                    continue
+                with mrcfile.open(path, permissive=True, header_only=True) as mrc:
+                    shape = [int(mrc.header.nx), int(mrc.header.ny)]
+                if cached[1].get('shape') == shape:
+                    result.append((path, os.path.getsize(path)))
+            return result
 
 
 class Image:

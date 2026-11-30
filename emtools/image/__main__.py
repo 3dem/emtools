@@ -14,6 +14,7 @@
 # *
 # **************************************************************************
 
+import os
 import argparse
 import mrcfile
 import numpy as np
@@ -58,10 +59,36 @@ def compare_images(inputFile1, inputFile2):
 
 
 
+def thumbnails(path, threads=4, remove_mrc=False, force=False):
+    """ Create the cached micrograph thumbnails of a project (all its jobs)
+    or of a single job, and optionally remove the micrographs .mrc files
+    that have a valid thumbnail. """
+    from emtools.utils import Pretty
+
+    mt, job = Thumbnail.MicrographCache.from_path(path)
+    print(f"Project: {mt.root}" + (f", job: {job}" if job else ''))
+    mics = mt.micrographs(job)
+    print(f"Micrographs: {len(mics)}, thumbnails in {os.path.join(mt.root, mt.FOLDER)}")
+    counts = mt.generate(mics, threads=threads)
+    print(f"Thumbnails: {counts}")
+
+    if remove_mrc:
+        removable = mt.removable_mrc(mics)
+        total = sum(size for _, size in removable)
+        print(f"Micrographs .mrc with a valid thumbnail: {len(removable)} "
+              f"({Pretty.size(total)})")
+        if not force:
+            print("Dry run, nothing removed. Use --force to remove them.")
+            return
+        for fn, _ in removable:
+            os.remove(fn)
+        print(f"Removed {len(removable)} micrographs ({Pretty.size(total)})")
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('path', metavar="IMAGE_PATH",
-                   help="Image path")
+                   help="Image path (or project/job folder with --thumbnails)")
     p.add_argument('--show', '-s', action='store_true',
                    help="Show the image")
     p.add_argument('--max-size', '-m', type=int, default=512,
@@ -72,9 +99,24 @@ def main():
                   help="Output file name")
     p.add_argument('--compare', '-c', 
                   help="Compare the image with another image.")
+    g = p.add_argument_group('Micrograph thumbnails')
+    g.add_argument('--thumbnails', action='store_true',
+                   help="Create the micrograph thumbnails of a project (all the "
+                        "jobs with micrographs) or of a job folder, in "
+                        "<project>/.emhub/thumbnails")
+    g.add_argument('--threads', '-j', type=int, default=4,
+                   help="Threads to create the thumbnails")
+    g.add_argument('--remove-mrc', action='store_true',
+                   help="Remove the micrographs .mrc files that have a valid "
+                        "thumbnail (dry run, use --force to remove them)")
+    g.add_argument('--force', action='store_true',
+                   help="Really remove the .mrc files with --remove-mrc")
     args = p.parse_args()
 
-    if args.show:
+    if args.thumbnails:
+        thumbnails(args.path, threads=args.threads,
+                   remove_mrc=args.remove_mrc, force=args.force)
+    elif args.show:
         show2D(args.path, size=args.max_size)
     elif args.bin:
         if args.bin > 1:
