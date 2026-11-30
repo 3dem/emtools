@@ -365,12 +365,35 @@ class Thumbnail:
                                 os.path.splitext(rel)[0] + self.SUFFIX)
 
         # ---------------------- Thumbnails ----------------------------------
+        # The JPEG comment (COM segment) is written and read here, since
+        # Pillow only supports writing it from version 9.4
         @staticmethod
-        def _info(data):
+        def _add_comment(data, comment):
+            """ JPEG bytes with a COM segment (comment bytes) after the SOI. """
+            if data[:2] != b'\xff\xd8':
+                raise Exception("Not a JPEG image")
+            return (data[:2] + b'\xff\xfe' + (len(comment) + 2).to_bytes(2, 'big')
+                    + comment + data[2:])
+
+        @staticmethod
+        def _comment(data):
+            """ Bytes of the first COM segment of a JPEG, None if there is none. """
+            i = 2
+            while i + 4 <= len(data) and data[i] == 0xFF:
+                marker = data[i + 1]
+                if marker in (0xD9, 0xDA):  # end of image, start of scan
+                    break
+                size = int.from_bytes(data[i + 2:i + 4], 'big')
+                if marker == 0xFE:
+                    return data[i + 4:i + 2 + size]
+                i += 2 + size
+            return None
+
+        @classmethod
+        def _info(cls, data):
             """ Metadata (comment JSON) of a JPEG thumbnail, None if missing. """
             try:
-                with PIL.Image.open(io.BytesIO(data)) as img:
-                    info = json.loads(img.info['comment'])
+                info = json.loads(cls._comment(data))
                 return info if 'scale' in info else None
             except Exception:
                 return None
@@ -389,10 +412,10 @@ class Thumbnail:
             info = self._info(data)
             return (data, info) if info else None
 
-        def create(self, mic_path, save=True):
+        def create(self, mic_path, save=True, strict=False):
             """ Compute the thumbnail of a micrograph: (jpeg bytes, info).
             It is saved in the cache if possible (errors writing it are ignored,
-            the thumbnail is then only returned). """
+            the thumbnail is then only returned, unless strict). """
             mic = self.mic_path(mic_path)
             with mrcfile.open(mic, permissive=True) as mrc:
                 array = mrc.data[0] if mrc.data.ndim == 3 else mrc.data
@@ -404,9 +427,8 @@ class Thumbnail:
 
             info = {'scale': thumb.scale, 'shape': [xs, ys], 'pixel_size': pixel_size}
             buf = io.BytesIO()
-            img.save(buf, format='JPEG', quality=self.quality,
-                     comment=json.dumps(info).encode())
-            data = buf.getvalue()
+            img.save(buf, format='JPEG', quality=self.quality)
+            data = self._add_comment(buf.getvalue(), json.dumps(info).encode())
 
             if save and (path := self.path(mic_path)):
                 tmp = f'{path}.{os.getpid()}.tmp'
@@ -421,6 +443,8 @@ class Thumbnail:
                 except OSError:
                     if os.path.exists(tmp):
                         os.remove(tmp)
+                    if strict:
+                        raise
             return data, info
 
         def get(self, mic_path):
@@ -484,8 +508,12 @@ class Thumbnail:
                 if not os.path.exists(self.mic_path(mic)):
                     return 'missing'
                 try:
-                    self.create(mic)
-                    return 'created' if self.load(mic) else 'failed'
+                    self.create(mic, strict=True)
+                    if self.load(mic):
+                        return 'created'
+                    log(f"ERROR: {mic}: the saved thumbnail is not valid: "
+                        f"{self.path(mic)}")
+                    return 'failed'
                 except Exception as e:
                     log(f"ERROR: {mic}: {e}")
                     return 'failed'
