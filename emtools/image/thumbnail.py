@@ -447,6 +447,15 @@ class Thumbnail:
                         raise
             return data, info
 
+        def mtime(self, mic_path):
+            """ Modification time of a micrograph or, if it was removed, of
+            its thumbnail (not older than the micrograph). None if neither
+            exists. """
+            for path in [self.mic_path(mic_path), self.path(mic_path)]:
+                if path and os.path.exists(path):
+                    return os.path.getmtime(path)
+            return None
+
         def get(self, mic_path):
             """ (jpeg bytes, info) of a micrograph thumbnail, from the cache or
             computed (and cached). """
