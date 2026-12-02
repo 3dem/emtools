@@ -119,3 +119,49 @@ class TestMicrographCache(unittest.TestCase):
             self.assertEqual(mt.get(mics[2])[1]['shape'], [1000, 600])
             self.assertEqual(mt.generate(mics, log=lambda m: None)['cached'], 3)
             self.assertIsNone(mt.path('/outside/project/mic.mrc'))
+
+    def test_ctf_thumbnails(self):
+        import numpy as np
+        import mrcfile
+        from emtools.image import Thumbnail
+
+        with tempfile.TemporaryDirectory() as root:
+            mics = self._project(root)
+            # emwrap preprocessing: CTF images (ctffind output, 1 x 512 x 512)
+            # in the job folder, plus a Relion-like ':mrc' suffix one
+            job = 'Preprocess/job002'
+            ctfs = [f'{job}/CTFs/mic_{i:03d}_ctf.mrc' for i in range(3)]
+            for ctf in ctfs:
+                os.makedirs(os.path.dirname(os.path.join(root, ctf)), exist_ok=True)
+                with mrcfile.new(os.path.join(root, ctf)) as mrc:
+                    mrc.set_data(np.random.normal(size=(1, 512, 512)).astype(np.float32))
+            with open(os.path.join(root, job, 'micrographs.star'), 'w') as f:
+                f.write('data_micrographs\nloop_\n_rlnMicrographName #1\n'
+                        '_rlnCtfImage #2\n')
+                f.write(''.join(f'{m} {c + (":mrc" if i == 2 else "")}\n'
+                                for i, (m, c) in enumerate(zip(mics, ctfs))))
+
+            ct = Thumbnail.CtfCache(root)
+            self.assertEqual(ct.images(), ctfs)
+            self.assertEqual(Thumbnail.MicrographCache(root).images(), mics)
+            self.assertIsNone(ct.get(f'{job}/CTFs/missing_ctf.mrc', required=False))
+
+            counts = ct.generate(ctfs, log=lambda m: None)
+            self.assertEqual(counts['created'], 3)
+            self.assertTrue(ct.path(ctfs[0]).endswith(
+                os.path.join('.emhub', 'thumbnails', 'Preprocess', 'job002',
+                             'CTFs', 'mic_000_ctf_thumb.jpg')))
+            data, info = ct.load(ctfs[2] + ':mrc')
+            self.assertTrue(data.startswith(b'\xff\xd8'))  # JPEG
+            self.assertEqual(info['shape'], [512, 512])
+            self.assertAlmostEqual(info['scale'], 2)
+
+            removable = ct.removable_mrc(ctfs)
+            self.assertEqual(len(removable), 3)
+            for path, _ in removable:
+                os.remove(path)
+            self.assertEqual(ct.get(ctfs[1], required=False)[1]['shape'], [512, 512])
+            self.assertEqual(ct.generate(ctfs, log=lambda m: None)['cached'], 3)
+            # Micrograph thumbnails are not mixed with the CTF ones
+            self.assertEqual(Thumbnail.MicrographCache(root).generate(
+                mics, log=lambda m: None)['created'], 3)

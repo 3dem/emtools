@@ -335,14 +335,15 @@ class Thumbnail:
         SUFFIX = '_thumb.jpg'
         MAX_SIZE = 768
         QUALITY = 85
-        # STAR files with the micrographs (rlnMicrographName) of a job
+        # STAR files with the micrographs of a job, and the column with them
         STAR_PATTERNS = ['micrographs*.star', 'corrected_micrographs.star']
+        LABEL = 'rlnMicrographName'
         PROJECT_FILE = 'default_pipeline.star'
 
-        def __init__(self, root, max_size=MAX_SIZE, quality=QUALITY):
+        def __init__(self, root, max_size=None, quality=None):
             self.root = os.path.abspath(root)
-            self.max_size = max_size
-            self.quality = quality
+            self.max_size = max_size or self.MAX_SIZE
+            self.quality = quality or self.QUALITY
 
         # ---------------------- Paths ---------------------------------------
         def mic_path(self, mic_path):
@@ -421,8 +422,7 @@ class Thumbnail:
                 array = mrc.data[0] if mrc.data.ndim == 3 else mrc.data
                 pixel_size = float(mrc.voxel_size.x) or None
                 ys, xs = array.shape
-                thumb = Thumbnail.Micrograph(max_size=(self.max_size, self.max_size),
-                                             output_format=None)
+                thumb = self._thumbnail()
                 img = thumb.from_array(array)
 
             info = {'scale': thumb.scale, 'shape': [xs, ys], 'pixel_size': pixel_size}
@@ -456,10 +456,21 @@ class Thumbnail:
                     return os.path.getmtime(path)
             return None
 
-        def get(self, mic_path):
+        def _thumbnail(self):
+            """ Thumbnail (PIL image output) used to create the cached ones. """
+            return Thumbnail.Micrograph(max_size=(self.max_size, self.max_size),
+                                        output_format=None)
+
+        def get(self, mic_path, required=True):
             """ (jpeg bytes, info) of a micrograph thumbnail, from the cache or
-            computed (and cached). """
-            return self.load(mic_path) or self.create(mic_path)
+            computed (and cached). If not required, None is returned when there
+            is neither the micrograph nor a valid thumbnail (instead of failing
+            to read the micrograph). """
+            if cached := self.load(mic_path):
+                return cached
+            if not required and not os.path.exists(self.mic_path(mic_path)):
+                return None
+            return self.create(mic_path)
 
         # ---------------------- Project / jobs ------------------------------
         @classmethod
@@ -476,11 +487,11 @@ class Thumbnail:
             job = None if root == path else os.path.relpath(path, root)
             return cls(root, **kwargs), job
 
-        def micrographs(self, job=None):
-            """ Micrographs (paths relative to the root) of a job, or of all the
-            jobs of the project, from their micrographs STAR files. Only the
-            micrographs inside the job folder are taken (the ones it produced,
-            e.g. not the input micrographs listed by a CTF job). """
+        def images(self, job=None):
+            """ Images (paths relative to the root) of a job, or of all the
+            jobs of the project, from the LABEL column of their micrographs STAR
+            files. Only the images inside the job folder are taken (the ones it
+            produced, e.g. not the input micrographs listed by a CTF job). """
             from emtools.metadata import StarFile
 
             if job:
@@ -500,10 +511,14 @@ class Thumbnail:
                         if 'micrographs' not in sf.getTableNames():
                             continue
                         for row in sf.iterTable('micrographs', guessType=False):
-                            name = getattr(row, 'rlnMicrographName', None)
+                            name = getattr(row, self.LABEL, None)
                             if name and (rel := self._rel(name)) and rel.startswith(prefix):
                                 mics.add(rel)
             return sorted(mics)
+
+        def micrographs(self, job=None):
+            """ Micrographs of a job or of the project, see images(). """
+            return self.images(job)
 
         def generate(self, mics, threads=4, log=print):
             """ Create the missing (or outdated) thumbnails of the micrographs.
@@ -547,6 +562,32 @@ class Thumbnail:
                 if cached[1].get('shape') == shape:
                     result.append((path, os.path.getsize(path)))
             return result
+
+    # Cached CTF images (power spectra) of a project, e.g. Thumbnail.CtfCache(root)
+    class CtfCache(MicrographCache):
+        """
+        Cached thumbnails of the CTF images (power spectra, rlnCtfImage of the
+        micrographs STAR files) of a processing project, as MicrographCache::
+
+            <root>/.emhub/thumbnails/<CTF image path without extension>_thumb.jpg
+
+        (e.g. External/job002/CTFs/mic_001_ctf.mrc ->
+        .emhub/thumbnails/External/job002/CTFs/mic_001_ctf_thumb.jpg). They are
+        made with the PSD thumbnail settings, with the size shown in EMhub, so
+        the CTF .mrc files of old projects can be removed.
+        """
+        LABEL = 'rlnCtfImage'
+        MAX_SIZE = 256
+
+        def mic_path(self, mic_path):
+            """ Full path of a CTF image (without the Relion ':mrc' suffix). """
+            if mic_path.endswith(':mrc'):
+                mic_path = mic_path[:-4]
+            return super().mic_path(mic_path)
+
+        def _thumbnail(self):
+            return Thumbnail.Psd(max_size=(self.max_size, self.max_size),
+                                 output_format=None)
 
 
 class Image:
