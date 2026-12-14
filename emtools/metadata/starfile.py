@@ -1258,10 +1258,9 @@ class RelionStar:
                 fullname = f"pipeline_{name}"
                 return sf.getTable(fullname) if fullname in tables else None
 
+            jobCounter = 1
             if tGeneral := _table('general'):
-                wf.jobNextIndex = int(tGeneral[0].rlnPipeLineJobCounter)
-            else:
-                wf.jobNextIndex = 1
+                jobCounter = int(tGeneral[0].rlnPipeLineJobCounter)
 
             if tProc := _table('processes'):
                 for row in tProc:
@@ -1271,6 +1270,12 @@ class RelionStar:
                                    status=row.rlnPipeLineProcessStatusLabel,
                                    jobtype=row.rlnPipeLineProcessTypeLabel,
                                    jobindex=RelionStar.job_index(jobId))
+
+            # Registering the jobs sets the next index after the last one,
+            # but the counter can be higher (e.g. the last jobs were deleted
+            # or a project with only some jobs of another one), as Relion,
+            # the ids are not reused
+            wf.jobNextIndex = max(jobCounter, wf.jobNextIndex)
 
             if tNodes := _table('nodes'):
                 nodes = {row.rlnPipeLineNodeName: row.rlnPipeLineNodeTypeLabel

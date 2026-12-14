@@ -578,6 +578,28 @@ class TestTable(unittest.TestCase):
         self.assertEqual([row.rlnB for row in t], [20, 30])
 
 
+class TestRelionPipeline(unittest.TestCase):
+    """Tests for reading and writing Relion pipeline STAR files."""
+
+    def test_job_counter(self):
+        """ The job counter is kept when it is higher than the last job
+        (e.g. the last jobs were deleted), the job ids are not reused. """
+        from emtools.jobs import Workflow
+        wf = Workflow()
+        wf.registerJob('Import/job002', status='Succeeded', alias='None',
+                       jobtype='test', jobindex=2)
+        wf.jobNextIndex = 10
+        with tempfile.TemporaryDirectory() as tmp:
+            pipeline = os.path.join(tmp, 'default_pipeline.star')
+            RelionStar.workflow_to_pipeline(wf, pipeline)
+            self.assertEqual(RelionStar.pipeline_to_workflow(pipeline).jobNextIndex, 10)
+
+            # A counter lower than the jobs is not used
+            wf.jobNextIndex = 1
+            RelionStar.workflow_to_pipeline(wf, pipeline)
+            self.assertEqual(RelionStar.pipeline_to_workflow(pipeline).jobNextIndex, 3)
+
+
 class TestRelionStarTomo(unittest.TestCase):
     """Tests for Relion tomography STAR file validation helpers."""
 
