@@ -22,11 +22,12 @@
 # *
 # **************************************************************************
 
+import os
 import unittest
 import time
 from pprint import pprint
 
-from emtools.utils import Timer, System
+from emtools.utils import Timer, System, Path
 
 
 class TestTimer(unittest.TestCase):
@@ -95,3 +96,71 @@ class TestResourceMonitor(unittest.TestCase):
         self.assertIsNone(ResourceMonitor.snapshot(os.getpid(), match='no-such-job-xyz'))
         self.assertIsNotNone(ResourceMonitor.snapshot(os.getpid(), dt=0.1,
                                                       match=os.path.basename(sys.argv[0])))
+
+
+
+class TestPathFiles(unittest.TestCase):
+    """ Path methods to read/write files shared between processes. """
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp(prefix='emtools_path_')
+        self.file = os.path.join(self.tmp, 'data.json')
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_write_atomic(self):
+        import json
+        Path.writeJsonAtomic(self.file, {'a': 1}, indent=2)
+        with open(self.file) as f:
+            self.assertEqual({'a': 1}, json.load(f))
+        txt = os.path.join(self.tmp, 'notes.txt')
+        Path.writeTextAtomic(txt, 'hello')
+        with open(txt) as f:
+            self.assertEqual('hello', f.read())
+        # A failed write keeps the old file and leaves no temporary files
+        with self.assertRaises(TypeError):
+            Path.writeJsonAtomic(self.file, {'a': object()})
+        with open(self.file) as f:
+            self.assertEqual({'a': 1}, json.load(f))
+        self.assertEqual(['data.json', 'notes.txt'], sorted(os.listdir(self.tmp)))
+
+    def test_signature(self):
+        self.assertIsNone(Path.signature(self.file))
+        Path.writeTextAtomic(self.file, 'one')
+        sig = Path.signature(self.file)
+        self.assertEqual(sig, Path.signature(self.file))
+        Path.writeTextAtomic(self.file, 'two!')  # replaced: new inode/size
+        self.assertNotEqual(sig, Path.signature(self.file))
+
+    def test_same_path(self):
+        link = os.path.join(self.tmp, 'link')
+        os.symlink(self.tmp, link)
+        self.assertTrue(Path.samePath(link, self.tmp))
+        self.assertFalse(Path.samePath(link, self.file))
+
+    def test_read_consistent(self):
+        Path.writeTextAtomic(self.file, '{"ok": true}')
+        calls = []
+
+        def _reader(path):
+            # The file changes during the first read
+            calls.append(path)
+            if len(calls) == 1:
+                Path.writeTextAtomic(path, '{"ok": true}  ')
+                return 'stale'
+            with open(path) as f:
+                return f.read().strip()
+
+        self.assertEqual('{"ok": true}', Path.readConsistent(self.file, _reader, delay=0.01))
+        self.assertEqual(2, len(calls))
+
+        def _failing(path):
+            raise ValueError("bad file")
+
+        with self.assertRaises(ValueError):
+            Path.readConsistent(self.file, _failing, retries=2, delay=0.01)
+        with self.assertRaises(FileNotFoundError):
+            Path.readConsistent(self.file + '.missing', open)

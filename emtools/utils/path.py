@@ -15,6 +15,8 @@
 # **************************************************************************
 
 import os
+import errno
+import uuid
 import shutil
 import time
 import tempfile
@@ -327,6 +329,96 @@ class Path:
                     result[rel_file_path] = "ERROR: Cannot read file"
 
         return result
+
+    # ------------- Safe reads/writes of files shared between processes ------
+    # The files can be read by other processes (maybe on other hosts, over
+    # NFS) while being written: writes replace the file atomically and reads
+    # check that the file did not change while being read.
+
+    @staticmethod
+    def freshStat(path):
+        """ Stat a path revalidating attributes with the server. On NFS, a
+        plain stat() can return cached attributes for up to a minute, while
+        open() forces close-to-open revalidation. Return None if the path is
+        missing or can not be opened. """
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            return None
+        try:
+            return os.fstat(fd)
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def signature(path):
+        """ (inode, size, mtime_ns) of a file, revalidated with the server,
+        or None if missing. Changes when the file is modified or replaced. """
+        st = Path.freshStat(path)
+        return None if st is None else (st.st_ino, st.st_size, st.st_mtime_ns)
+
+    @staticmethod
+    def samePath(path1, path2):
+        """ True if both paths are the same file or folder (also when one of
+        them is a link to the other). """
+        try:
+            return os.path.realpath(path1) == os.path.realpath(path2)
+        except OSError:
+            return False
+
+    @staticmethod
+    def readConsistent(path, reader, retries=5, delay=0.2):
+        """ Return reader(path), retrying when reading fails or the file
+        changes while being read (e.g. rewritten in place by another
+        program). Missing files raise FileNotFoundError right away. """
+        error = None
+        for _ in range(retries):
+            before = Path.signature(path)
+            if before is None:
+                raise FileNotFoundError(errno.ENOENT, 'File not found', path)
+            try:
+                result = reader(path)
+                if Path.signature(path) == before:
+                    return result
+                error = None
+            except FileNotFoundError:
+                raise
+            except Exception as e:
+                error = e
+            time.sleep(delay)
+        if error is not None:
+            raise error
+        return reader(path)
+
+    @staticmethod
+    def _atomicWrite(path, writer):
+        """ Write a temporary file in the same folder with writer(f) and
+        replace path with it, so readers never see a partial file. The
+        temporary name is unique also across threads of the same process. """
+        directory = os.path.dirname(os.path.abspath(path)) or '.'
+        name = os.path.basename(path)
+        tmp = os.path.join(directory,
+                           f'.{name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp')
+        try:
+            with open(tmp, 'w') as f:
+                writer(f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            raise
+
+    @staticmethod
+    def writeJsonAtomic(path, data, indent=4):
+        """ Write data as JSON, replacing the file atomically. """
+        Path._atomicWrite(path, lambda f: json.dump(data, f, indent=indent))
+
+    @staticmethod
+    def writeTextAtomic(path, content):
+        """ Write text, replacing the file atomically. """
+        Path._atomicWrite(path, lambda f: f.write(content))
 
 
 class FolderManager:
