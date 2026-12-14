@@ -85,7 +85,7 @@ class TestResourceMonitor(unittest.TestCase):
 
     def test_snapshot(self):
         import os
-        import sys
+        import psutil
         from emtools.utils import ResourceMonitor
 
         s = ResourceMonitor.snapshot(os.getpid(), dt=0.1)
@@ -94,8 +94,12 @@ class TestResourceMonitor(unittest.TestCase):
         self.assertGreater(s['rss_gb'], 0)
         # The command line must contain match
         self.assertIsNone(ResourceMonitor.snapshot(os.getpid(), match='no-such-job-xyz'))
+        # Take match from the real command line: sys.argv[0] is rewritten
+        # by 'python -m unittest' and differs from it on macOS framework
+        # builds (.../Python.app/Contents/MacOS/Python -m unittest ...)
+        match = psutil.Process(os.getpid()).cmdline()[-1]
         self.assertIsNotNone(ResourceMonitor.snapshot(os.getpid(), dt=0.1,
-                                                      match=os.path.basename(sys.argv[0])))
+                                                      match=match))
 
 
 
