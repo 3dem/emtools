@@ -56,6 +56,43 @@ class TestClusterJob(unittest.TestCase):
         with self.assertRaisesRegex(Exception, 'Timeout'):
             ClusterJob.run('sleep 5 {job_id}', '1', timeout=0.2)
 
+    def _fakeCommand(self, name, body):
+        """ Fake command of the queueing system, first in the PATH. """
+        path = os.path.join(self.tmp, name)
+        with open(path, 'w') as f:
+            f.write('#!/bin/bash\n' + body)
+        os.chmod(path, 0o755)
+
+    def test_is_active(self):
+        # bjobs -noheader -o stat ID, squeue -h -o %T -j ID
+        self._fakeCommand('bjobs', 'case "$4" in\n'
+                          '1) echo RUN;; 2) echo PEND;; 3) echo EXIT;;\n'
+                          '4) echo "Job <4> is not found" >&2;;\n'
+                          '*) echo "LSF is down" >&2; exit 1;; esac\n')
+        self._fakeCommand('squeue', 'case "$5" in\n'
+                          '1) echo RUNNING;; 2) echo PENDING;; 3) ;;\n'
+                          '4) echo "slurm_load_jobs error: Invalid job id '
+                          'specified" >&2; exit 1;;\n'
+                          '*) echo "Unable to contact slurm controller" >&2; '
+                          'exit 1;; esac\n')
+        expected = {1: True, 2: True, 3: False, 4: False, 5: None}
+        with unittest.mock.patch.dict(os.environ, {'PATH': self.tmp + ':/bin:/usr/bin'}):
+            self.assertEqual(ClusterJob.system(), 'LSF')
+            for system in ['LSF', 'Slurm', None]:
+                for jobId, active in expected.items():
+                    self.assertIs(ClusterJob.is_active(jobId, system), active,
+                                  msg=f"{system} job {jobId}")
+            with self.assertRaisesRegex(Exception, 'Invalid cluster job id'):
+                ClusterJob.is_active('1; rm -rf /')
+            os.remove(os.path.join(self.tmp, 'bjobs'))
+            self.assertEqual(ClusterJob.system(), 'Slurm')
+            self.assertIs(ClusterJob.is_active(1), True)
+            os.remove(os.path.join(self.tmp, 'squeue'))
+            # No queueing system here, or its command can not be run
+            self.assertIsNone(ClusterJob.system())
+            self.assertIsNone(ClusterJob.is_active(1))
+            self.assertIsNone(ClusterJob.is_active(1, 'LSF'))
+
     def test_current(self):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(('LSB_', 'SLURM_'))}
