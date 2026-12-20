@@ -33,6 +33,7 @@ import os
 import re
 import json
 import shlex
+import shutil
 import subprocess
 
 from ..utils import System
@@ -99,6 +100,65 @@ class ClusterJob:
         values = [v.strip() for v in lines[0].split('|')] + ['', '']
         memory = {k: v for k, v in zip(['max', 'avg'], values) if v and v != '-'}
         return memory or None
+
+    # States of a job that is still in the queueing system (pending,
+    # running or suspended), in any other state the job has ended
+    ACTIVE_STATES = {
+        'LSF': ('PEND', 'RUN', 'PROV', 'WAIT', 'PSUSP', 'USUSP', 'SSUSP'),
+        'Slurm': ('PENDING', 'CONFIGURING', 'RUNNING', 'COMPLETING',
+                  'SUSPENDED', 'STOPPED', 'RESIZING', 'REQUEUED',
+                  'REQUEUE_HOLD', 'REQUEUE_FED', 'RESV_DEL_HOLD',
+                  'SIGNALING', 'STAGE_OUT'),
+    }
+    # Error of the queueing system for a job id it does not know (anymore)
+    NOT_FOUND = {'LSF': 'is not found', 'Slurm': 'invalid job id'}
+
+    @staticmethod
+    def system():
+        """ Queueing system of this machine ('LSF' or 'Slurm'), from the
+        commands available in the PATH, or None. """
+        if shutil.which('bjobs'):
+            return 'LSF'
+        if shutil.which('squeue'):
+            return 'Slurm'
+        return None
+
+    @staticmethod
+    def is_active(job_id, system=None, timeout=10):
+        """ Ask the queueing system (LSF bjobs or Slurm squeue) if a cluster
+        job is still there: pending, running or suspended.
+
+        Args:
+            job_id: Cluster job id.
+            system: 'LSF' or 'Slurm', by default the one of this machine.
+
+        Returns:
+            True if the job is active, False if it ended (or the queueing
+            system does not know it anymore) and None if it could not be
+            queried (no queueing system, timeout or another error).
+        """
+        job_id = str(job_id).strip()
+        if not ClusterJob.ID_RE.match(job_id):
+            raise Exception(f"Invalid cluster job id '{job_id}'.")
+        system = system or ClusterJob.system()
+        if system == 'LSF':
+            cmd = ['bjobs', '-noheader', '-o', 'stat', job_id]
+        elif system == 'Slurm':
+            cmd = ['squeue', '-h', '-o', '%T', '-j', job_id]
+        else:
+            return None
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        # bjobs reports an unknown job in stderr, with exit code 0 or 255
+        if ClusterJob.NOT_FOUND[system] in (p.stderr + p.stdout).lower():
+            return False
+        if p.returncode != 0:
+            return None
+        states = p.stdout.split()
+        # squeue prints nothing for a job that ended
+        return any(s.upper() in ClusterJob.ACTIVE_STATES[system] for s in states)
 
     @staticmethod
     def command(template, job_id):
