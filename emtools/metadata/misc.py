@@ -432,15 +432,8 @@ class TomoFiles:
     def movieDims(moviePath):
         """ Return (x, y, frames) from the movie header, or None. """
         try:
-            if moviePath.lower().endswith('.mrc'):
-                import mrcfile
-                with mrcfile.open(moviePath, header_only=True, permissive=True) as mrc:
-                    h = mrc.header
-                    return int(h.nx), int(h.ny), int(h.nz)
-            import tifffile
-            with tifffile.TiffFile(moviePath) as tif:
-                y, x = tif.pages[0].shape[:2]
-                return x, y, len(tif.pages)
+            from emtools.image import Image
+            return Image.get_header(moviePath).dims
         except Exception as e:
             print(Color.red(f"Could not read dimensions from {moviePath}: {e}"))
             return None
