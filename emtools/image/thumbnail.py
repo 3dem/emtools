@@ -19,6 +19,8 @@ import io
 import os
 import glob
 import json
+import math
+from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import base64
@@ -420,7 +422,7 @@ class Thumbnail:
             mic = self.mic_path(mic_path)
             with mrcfile.open(mic, permissive=True) as mrc:
                 array = mrc.data[0] if mrc.data.ndim == 3 else mrc.data
-                pixel_size = float(mrc.voxel_size.x) or None
+                pixel_size = Image.mrc_pixel_size(mrc)
                 ys, xs = array.shape
                 thumb = self._thumbnail()
                 img = thumb.from_array(array)
@@ -557,8 +559,7 @@ class Thumbnail:
                 path = self.mic_path(mic)
                 if not os.path.exists(path) or not (cached := self.load(mic)):
                     continue
-                with mrcfile.open(path, permissive=True, header_only=True) as mrc:
-                    shape = [int(mrc.header.nx), int(mrc.header.ny)]
+                shape = list(Image.get_header(path).dims[:2])
                 if cached[1].get('shape') == shape:
                     result.append((path, os.path.getsize(path)))
             return result
@@ -590,48 +591,135 @@ class Thumbnail:
                                  output_format=None)
 
 
+class ImageHeader(namedtuple('ImageHeader',
+                             ['dims', 'shape', 'pixel_size', 'voxel_size',
+                              'dtype', 'spacegroup'])):
+    """ What the header of an image file says, read without the image data
+    (see Image.get_header).
+
+    Attributes:
+        dims: (x, y, z) as written in the header, always three values
+            (MRC: nx, ny, nz; TIFF: width, height, number of pages).
+        shape: shape of the data array in numpy order, e.g. (z, y, x) for a
+            volume or a stack and (y, x) for a single image.
+        pixel_size: pixel size in Å (X axis), or None if the header has none.
+        voxel_size: (x, y, z) in Å, or None unless the three are set.
+        dtype: numpy dtype of the data (None if the MRC mode is unknown).
+        spacegroup: MRC space group (0 for images and stacks, 1 or more for
+            volumes), None for TIFF files.
+    """
+    __slots__ = ()
+
+
 class Image:
+    MRC_EXTS = ('.mrc', '.mrcs')
+    TIFF_EXTS = ('.tif', '.tiff', '.eer', '.gain')
+
     @staticmethod
-    def _mrc_data_type(mrc, image_lower):
+    def _angstroms(value):
+        """ A size of an MRC header (float32) as a float, or None if it is
+        not set (zero, negative or not a number). """
+        try:
+            # Shortest decimal of the float32: 1.35, not 1.350000023841858
+            value = float(str(np.float32(value)))
+        except (TypeError, ValueError):
+            return None
+        return value if math.isfinite(value) and value > 0 else None
+
+    @staticmethod
+    def mrc_pixel_size(mrc):
+        """ Pixel size (Å, X axis) of an open mrcfile, or None if its header
+        does not have it. For a file that is not open, use get_header. """
+        try:
+            return Image._angstroms(mrc.voxel_size.x)
+        except Exception:
+            return None
+
+    @staticmethod
+    def get_header(imagePath, permissive=True, check_size=False):
+        """ Read the header of an image file, and not its data, as an
+        ImageHeader (dims, shape, pixel_size, voxel_size, dtype, spacegroup).
+
+        TIFF-like files (.tif, .tiff, .eer, .gain) are read as TIFF and any
+        other file as MRC (.mrc, .mrcs, .st, .rec, .map, ...).
+
+        Args:
+            imagePath: path of the image file.
+            permissive: accept MRC files with a non-standard header.
+            check_size: raise ValueError if an MRC file is shorter than its
+                header says (truncated), as reading its data would do.
+        """
+        if imagePath.lower().endswith(Image.TIFF_EXTS):
+            with tifffile.TiffFile(imagePath) as tif:
+                page = tif.pages[0]
+                x, y = int(page.imagewidth), int(page.imagelength)
+                n = len(tif.pages)
+                return ImageHeader((x, y, n), (n, y, x) if n > 1 else (y, x),
+                                   None, None, page.dtype, None)
+
+        with mrcfile.open(imagePath, header_only=True,
+                          permissive=permissive) as mrc:
+            h = mrc.header
+            dims = (int(h.nx), int(h.ny), int(h.nz))
+            shape = mrcfile.utils.data_shape_from_header(h)
+            try:
+                dtype = mrcfile.utils.data_dtype_from_header(h)
+            except ValueError:  # unknown mode in a permissive read
+                if check_size:
+                    raise
+                dtype = None
+            if check_size:
+                expected = (1024 + int(h.nsymbt)  # main + extended header
+                            + dims[0] * dims[1] * dims[2] * dtype.itemsize)
+                actual = os.path.getsize(imagePath)
+                if actual < expected:
+                    raise ValueError(f"MRC file is truncated: expected "
+                                     f"{expected} bytes, found {actual}")
+            vs = mrc.voxel_size
+            voxel = tuple(Image._angstroms(v) for v in (vs.x, vs.y, vs.z))
+            return ImageHeader(dims, shape, voxel[0],
+                               voxel if all(voxel) else None,
+                               dtype, int(h.ispg))
+
+    @staticmethod
+    def _mrc_data_type(header, image_lower):
+        """ STACK_2D or VOLUME of a 3D MRC file, from its ImageHeader. """
         if image_lower.endswith('.mrcs'):
             return STACK_2D
-        if mrc.is_volume():
-            return VOLUME
-        if mrc.is_image_stack():
-            return STACK_2D
+        if len(header.shape) == 3:
+            return STACK_2D if header.spacegroup == 0 else VOLUME
         return None
 
     @staticmethod
     def get_metadata(imagePath):
         """Return structured metadata for EM image files, or None."""
         imageLower = imagePath.lower()
-        if imageLower.endswith('.mrc') or imageLower.endswith('.mrcs'):
-            with mrcfile.open(imagePath) as mrc:
-                dims = mrc.data.shape[::-1]
-                if len(dims) == 2:
-                    x, y = dims
+        if imageLower.endswith(Image.MRC_EXTS):
+            # Only the header is read; a truncated file is still an error
+            header = Image.get_header(imagePath, permissive=False,
+                                      check_size=True)
+            dims = header.shape[::-1]
+            if len(dims) == 2:
+                x, y = dims
+                return {
+                    'info': f'{x} x {y}',
+                }
+            if len(dims) == 3:
+                x, y, third = dims
+                is_cube = x == y == third
+                data_type = VOLUME if is_cube else Image._mrc_data_type(header, imageLower)
+                if data_type == VOLUME:
                     return {
-                        'info': f'{x} x {y}',
-                    }
-                if len(dims) == 3:
-                    x, y, third = dims
-                    is_cube = x == y == third
-                    data_type = VOLUME if is_cube else Image._mrc_data_type(mrc, imageLower)
-                    if data_type == VOLUME:
-                        return {
-                            'dataType': data_type,
-                            'info': f'{x} x {y} x {third}',
-                        }
-                    return {
-                        'dataType': STACK_2D,
+                        'dataType': data_type,
                         'info': f'{x} x {y} x {third}',
                     }
+                return {
+                    'dataType': STACK_2D,
+                    'info': f'{x} x {y} x {third}',
+                }
             return None
 
-        if (imageLower.endswith('.tif') or
-                imageLower.endswith('.tiff') or
-                imageLower.endswith('.eer') or
-                imageLower.endswith('.gain')):
+        if imageLower.endswith(Image.TIFF_EXTS):
             dims = Image.get_dimensions(imagePath)
             if len(dims) == 2:
                 x, y = dims
@@ -648,31 +736,20 @@ class Image:
 
     @staticmethod
     def get_dimensions(imagePath):
+        """ (x, y) of a single image or (x, y, n) of a stack or volume, from
+        the header of an MRC or TIFF-like file. None for other files. """
         imageLower = imagePath.lower()
-        if imageLower.endswith('.mrc') or imageLower.endswith('.mrcs'):
-            # Read only the header, not the (possibly large) data block
-            with mrcfile.open(imagePath, header_only=True) as mrc:
-                h = mrc.header
-                x, y, z = int(h.nx), int(h.ny), int(h.nz)
-                # Check the file size, as reading the data would do, so a
-                # truncated file is still reported as an error
-                dtype = mrcfile.utils.data_dtype_from_header(h)
-                expected = (1024 + int(h.nsymbt)  # main + extended header
-                            + x * y * z * dtype.itemsize)
-                actual = os.path.getsize(imagePath)
-                if actual < expected:
-                    raise ValueError(f"MRC file is truncated: expected "
-                                     f"{expected} bytes, found {actual}")
-                # Same as data.shape[::-1]: a single image is 2D
-                return (x, y, z) if z > 1 else (x, y)
-        elif (imageLower.endswith('.tif') or
-              imageLower.endswith('.tiff') or
-              imageLower.endswith('.eer') or
-              imageLower.endswith('.gain')):
-            with tifffile.TiffFile(imagePath) as tif:
-                n = len(tif.pages)
-                y, x = tif.pages[0].shape
-                return (x, y, n) if n > 1 else (x, y)
+        if imageLower.endswith(Image.MRC_EXTS):
+            # Check the file size, as reading the data would do, so a
+            # truncated file is still reported as an error
+            dims = Image.get_header(imagePath, permissive=False,
+                                    check_size=True).dims
+        elif imageLower.endswith(Image.TIFF_EXTS):
+            dims = Image.get_header(imagePath).dims
+        else:
+            return None
+        # Same as data.shape[::-1]: a single image is 2D
+        return dims if dims[2] > 1 else dims[:2]
 
     @staticmethod
     def get_array(imagePath):

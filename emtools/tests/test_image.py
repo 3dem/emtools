@@ -56,6 +56,105 @@ class TestImage(unittest.TestCase):
         for f, d in zip(files, dims):
             self.assertEqual(Image.get_dimensions(f), d)
 
+    def _mrc(self, root, name, shape, voxel_size=None, stack=False):
+        import numpy as np
+        import mrcfile
+        path = os.path.join(root, name)
+        with mrcfile.new(path) as mrc:
+            mrc.set_data(np.zeros(shape, dtype=np.float32))
+            if stack:
+                mrc.set_image_stack()
+            if voxel_size:
+                mrc.voxel_size = voxel_size
+        return path
+
+    def test_header(self):
+        """ Dimensions and pixel size from the header, without the data. """
+        import numpy as np
+        import mrcfile
+        import tifffile
+        from emtools.image import ImageHeader, STACK_2D, VOLUME
+
+        with tempfile.TemporaryDirectory() as root:
+            # Volume: any extension that is not a TIFF one is read as MRC
+            vol = self._mrc(root, 'vol.rec', (4, 6, 8), voxel_size=1.35)
+            h = Image.get_header(vol)
+            self.assertIsInstance(h, ImageHeader)
+            self.assertEqual(h.dims, (8, 6, 4))
+            self.assertEqual(h.shape, (4, 6, 8))
+            # The float32 of the header, without its noise (1.3500000238...)
+            self.assertEqual(h.pixel_size, 1.35)
+            self.assertEqual(h.voxel_size, (1.35, 1.35, 1.35))
+            self.assertEqual(h.dtype, np.float32)
+            self.assertEqual(h.spacegroup, 1)
+            with mrcfile.open(vol) as mrc:
+                self.assertEqual(Image.mrc_pixel_size(mrc), 1.35)
+
+            # Different size per axis, and a float32 value above 16 A
+            vol = self._mrc(root, 'tomo.mrc', (4, 6, 8), voxel_size=(21.44, 10.0, 5.5))
+            h = Image.get_header(vol)
+            self.assertEqual(h.voxel_size, (21.44, 10.0, 5.5))
+            self.assertEqual(h.pixel_size, 21.44)
+            self.assertEqual(Image.get_dimensions(vol), (8, 6, 4))
+            self.assertEqual(Image.get_metadata(vol),
+                             {'dataType': VOLUME, 'info': '8 x 6 x 4'})
+
+            # Single image without pixel size
+            img = self._mrc(root, 'mic.mrc', (6, 8))
+            h = Image.get_header(img)
+            self.assertEqual(h.dims, (8, 6, 1))
+            self.assertEqual(h.shape, (6, 8))
+            self.assertIsNone(h.pixel_size)
+            self.assertIsNone(h.voxel_size)
+            self.assertEqual(Image.get_dimensions(img), (8, 6))
+            self.assertEqual(Image.get_metadata(img), {'info': '8 x 6'})
+            with mrcfile.open(img) as mrc:
+                self.assertIsNone(Image.mrc_pixel_size(mrc))
+
+            # Stack of images: by its space group, or by the .mrcs extension
+            stack = self._mrc(root, 'stack.mrc', (4, 6, 8), voxel_size=1.1, stack=True)
+            h = Image.get_header(stack)
+            self.assertEqual((h.dims, h.shape, h.spacegroup), ((8, 6, 4), (4, 6, 8), 0))
+            self.assertEqual(Image.get_metadata(stack),
+                             {'dataType': STACK_2D, 'info': '8 x 6 x 4'})
+            classes = self._mrc(root, 'classes.mrcs', (4, 6, 8))
+            self.assertEqual(Image.get_metadata(classes)['dataType'], STACK_2D)
+            cube = self._mrc(root, 'cube.mrc', (8, 8, 8), stack=True)
+            self.assertEqual(Image.get_metadata(cube)['dataType'], VOLUME)
+
+            # Truncated file: the header is still read, unless it is checked
+            with open(vol, 'r+b') as f:
+                f.truncate(os.path.getsize(vol) - 16)
+            self.assertEqual(Image.get_header(vol).dims, (8, 6, 4))
+            for func in (lambda: Image.get_header(vol, check_size=True),
+                         lambda: Image.get_dimensions(vol),
+                         lambda: Image.get_metadata(vol)):
+                with self.assertRaises(ValueError):
+                    func()
+
+            # TIFF: one or several pages, no pixel size
+            tif = os.path.join(root, 'movie.tiff')
+            tifffile.imwrite(tif, np.zeros((3, 6, 8), dtype=np.uint8),
+                             photometric='minisblack')
+            h = Image.get_header(tif)
+            self.assertEqual((h.dims, h.shape), ((8, 6, 3), (3, 6, 8)))
+            self.assertIsNone(h.pixel_size)
+            self.assertIsNone(h.spacegroup)
+            self.assertEqual(Image.get_dimensions(tif), (8, 6, 3))
+            tifffile.imwrite(tif, np.zeros((6, 8), dtype=np.uint8))
+            self.assertEqual(Image.get_header(tif).shape, (6, 8))
+            self.assertEqual(Image.get_dimensions(tif), (8, 6))
+
+            self.assertIsNone(Image.get_dimensions(os.path.join(root, 'notes.txt')))
+
+    def test_movie_dims(self):
+        from emtools.metadata.misc import TomoFiles
+
+        with tempfile.TemporaryDirectory() as root:
+            movie = self._mrc(root, 'TS_1_001_0.0.mrc', (5, 6, 8))
+            self.assertEqual(TomoFiles.movieDims(movie), (8, 6, 5))
+            self.assertIsNone(TomoFiles.movieDims(os.path.join(root, 'missing.mrc')))
+
 
 
 class TestMicrographCache(unittest.TestCase):
